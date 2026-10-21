@@ -1,0 +1,862 @@
+#!/usr/bin/env python3
+
+import argparse
+import ctypes
+import json
+import subprocess
+import sys
+
+import drgn
+from drgn.helpers.linux.fs import fget
+from drgn.helpers.linux.pid import find_task
+from drgn.helpers.linux.wait import (
+    waitqueue_active,
+    waitqueue_for_each_entry,
+)
+
+from bcc import BPF
+
+
+common_program = r"""
+#include <linux/eventfd.h>
+#include <linux/fs.h>
+#include <linux/poll.h>
+
+struct data_t {
+  void *ctx;
+  char  side;
+  char  dir;
+  int stack_id;
+  char comm[TASK_COMM_LEN];
+  u32 pid;
+};
+
+BPF_HASH(targets, u64, u8);
+BPF_PERF_OUTPUT(events);
+BPF_STACK_TRACE(stacks, 2048);
+
+static int trace(struct pt_regs *reg_ctx, struct eventfd_ctx *eventfd_ctx, char side, char dir) {
+   u64 key = (u64)eventfd_ctx;
+   if (!targets.lookup(&key))
+       return 0;
+
+   int stack_id = -1;
+#ifdef WITH_STACK_TRACE
+   if (side == 'k')
+       stack_id = stacks.get_stackid(reg_ctx, 0);
+   else
+       stack_id = stacks.get_stackid(reg_ctx, BPF_F_USER_STACK);
+#endif
+   u32 pid = bpf_get_current_pid_tgid();
+   struct data_t data = {
+       .ctx = eventfd_ctx,
+       .side = side,
+       .dir = dir,
+       .stack_id = stack_id,
+       .pid = pid,
+   };
+   bpf_get_current_comm(&data.comm, sizeof(data.comm));
+   events.perf_submit(reg_ctx, &data, sizeof(data));
+   return 0;
+}
+"""
+
+kernel_trace_fns = """
+int trace_evtfd_Kw(struct pt_regs *reg_ctx, struct eventfd_ctx *eventfd_ctx, __poll_t mask) {
+   return trace(reg_ctx, eventfd_ctx, 'k', 'w');
+}
+
+int trace_evtfd_Kr(struct pt_regs *reg_ctx, struct eventfd_ctx *eventfd_ctx, __u64 *cnt) {
+   return trace(reg_ctx, eventfd_ctx, 'k', 'r');
+}
+
+int trace_evtfd_KR(struct pt_regs *reg_ctx, struct eventfd_ctx *eventfd_ctx, wait_queue_entry_t *wait,
+                                  __u64 *cnt) {
+   return trace(reg_ctx, eventfd_ctx, 'k', 'R');
+}
+"""
+
+user_trace_fns = """
+int trace_evetfd_Up(struct pt_regs *reg_ctx, struct file *file, poll_table *wait) {
+   struct eventfd_ctx *eventfd_ctx = file->private_data;
+   return trace(reg_ctx, eventfd_ctx, 'u', 'p');
+}
+
+int trace_evetfd_Ur(struct pt_regs *reg_ctx, struct kiocb *iocb, struct iov_iter *to) {
+   struct file *file = iocb->ki_filp;
+   struct eventfd_ctx *eventfd_ctx = file->private_data;
+   return trace(reg_ctx, eventfd_ctx, 'u', 'r');
+}
+
+int trace_evetfd_Uw(struct pt_regs *reg_ctx, struct file *file, const char __user *buf,
+			     size_t count, loff_t *ppos) {
+   struct eventfd_ctx *eventfd_ctx = file->private_data;
+   return trace(reg_ctx, eventfd_ctx, 'u', 'w');
+}
+"""
+
+KERNEL_KMAP = (
+    ('write',  b'eventfd_signal_mask',           'trace_evtfd_Kw'),
+    ('read',   b'eventfd_ctx_do_read',           'trace_evtfd_Kr'),
+    ('remove', b'eventfd_ctx_remove_wait_queue', 'trace_evtfd_KR'),
+)
+
+USER_KMAP = (
+    ('read',   b'eventfd_read',  'trace_evetfd_Ur'),
+    ('write',  b'eventfd_write', 'trace_evetfd_Uw'),
+    ('poll',   b'eventfd_poll',  'trace_evetfd_Up'),
+)
+
+VALID_EVENTS = frozenset(('read', 'write', 'poll', 'remove'))
+
+
+def gen_program(mode, stack_trace=False, event_filter=None):
+    program = ""
+    if stack_trace:
+        program += "#define WITH_STACK_TRACE 1\n"
+    program += common_program
+
+    entries = []
+    if mode in ("kernel", "both"):
+        program += kernel_trace_fns
+        entries.extend(KERNEL_KMAP)
+    if mode in ("user", "both"):
+        program += user_trace_fns
+        entries.extend(USER_KMAP)
+
+    if event_filter is not None:
+        entries = [e for e in entries if e[0] in event_filter]
+
+    kmap = tuple((sym, fn) for _, sym, fn in entries)
+
+    dirmap = {
+        b'r': 'read',
+        b'w': 'write',
+        b'R': 'remove',
+        b'p': 'poll',
+    }
+    return program, kmap, dirmap
+
+
+class EventfdTracer():
+    def __init__(self, bpf_program, kmap, verbosity=0):
+        self.prog = drgn.program_from_kernel()
+
+        self.eventfd_ctx_t = self.prog.type('struct eventfd_ctx *')
+        self.eventfd_ctxs = {}
+        self.verbosity = verbosity
+
+        if not bpf_program:
+            return
+
+        self.bpf = BPF(
+            text=bpf_program,
+            cflags=["-fms-extensions", "-Wno-microsoft-anon-tag"],
+        )
+        for f, cb in kmap:
+            if not self.bpf.get_kprobe_functions(f):
+                raise RuntimeError(f"Symbol {f} not found")
+            self.bpf.attach_kprobe(event=f, fn_name=cb)
+
+    def resolve(self, pid, fd):
+        task = find_task(self.prog, pid)
+        if not task:
+            raise ValueError(f"pid {pid} not found")
+        fobj = fget(task, fd)
+        if not fobj:
+            raise ValueError(f"(pid: {pid} fd: {fd}) is not open")
+        if self.prog.variable('eventfd_fops').address_of_() != fobj.f_op:
+            raise ValueError(f"(pid: {pid} fd: {fd}) doesn't open an eventfd")
+        priv = fobj.private_data
+        eventfd_ctx = drgn.cast(self.eventfd_ctx_t, priv)
+
+        return eventfd_ctx.value_()
+
+    def _register_target(self, k, pid, fd):
+        v = self.eventfd_ctxs.get(k, None)
+        if not v:
+            v = []
+        if (pid, fd) not in v:
+            v.append((pid, fd))
+        self.eventfd_ctxs[k] = v
+        if hasattr(self, "bpf"):
+            self.bpf["targets"][ctypes.c_uint64(k)] = ctypes.c_uint8(1)
+        if self.verbosity > 0:
+            print(f'Tracing 0x{k:16x} (pid: {pid:d}, fd: {fd:d})',
+                  file=sys.stderr, flush=True)
+        return True
+
+    def prepare_ctx(self, eventfd_ctx):
+        return self._register_target(eventfd_ctx, 0, 0)
+
+    def prepare(self, pid, fd):
+        k = self.resolve(pid, fd)
+        return self._register_target(k, pid, fd)
+
+    def prepare_pid(self, pid):
+        found = False
+        for _, _, fd, _ in get_all_eventfds(pid):
+            try:
+                self.prepare(pid, fd)
+                found = True
+            except ValueError as exc:
+                print(f"warning: {exc}", file=sys.stderr)
+        return found
+
+    def prepare_all(self):
+        found = False
+        for _, pid, fd, _ in get_all_eventfds(None):
+            try:
+                self.prepare(pid, fd)
+                found = True
+            except ValueError:
+                pass
+        return found
+
+    def _format_fds(self, vs):
+        fds = [f"pid:{p} fd:{f}" for p, f in vs if p > 0]
+        if not fds:
+            return ""
+        return " [" + ", ".join(fds) + "]"
+
+    def callback(self, cpu, data, size, mode, dirmap):
+        if not self.nolimit and self.count <= 0:
+            return
+
+        b = self.bpf
+        event = b['events'].event(data)
+
+        vs = self.eventfd_ctxs.get(event.ctx, False)
+        if not vs:
+            return
+
+        comm = event.comm.decode('utf-8', 'replace')
+        dir = dirmap.get(event.dir, '?')
+        sidemap = {
+            b'k': 'kernel',
+            b'u': 'user',
+        }
+        side = sidemap.get(event.side, '?')
+        fd_str = self._format_fds(vs)
+
+        print(f'{comm}[{event.pid}]: {side} {dir}(0x{event.ctx:16x}){fd_str}',
+              flush=True)
+
+        if event.stack_id >= 0:
+            kernel_stack = (event.side == b'k')
+            stack = list(b.get_table("stacks").walk(event.stack_id))
+            for addr in stack:
+                sym = b.sym(addr, -1 if kernel_stack else event.pid,
+                            show_module=True, show_offset=True)
+                if isinstance(sym, bytes):
+                    sym = sym.decode('utf-8', 'replace')
+                print(f"        {sym}", flush=True)
+
+        if not self.nolimit:
+            self.count -= 1
+
+    def trace(self, count, mode, dirmap):
+        self.count = count
+        self.nolimit = (self.count == 0)
+
+        self.bpf["events"].open_perf_buffer(
+            lambda cpu, data, size: self.callback(cpu, data, size, mode, dirmap)
+        )
+        if self.verbosity == 0:
+            n = sum(len(v) for v in self.eventfd_ctxs.values())
+            word = "target" if n == 1 else "targets"
+            print(f"Tracing {n:d} {word}", file=sys.stderr, flush=True)
+        while self.nolimit or self.count > 0:
+            try:
+                self.bpf.perf_buffer_poll()
+            except KeyboardInterrupt:
+                exit()
+
+    def waiters(self, eventfd_addr, with_stack_trace):
+        eventfd_obj = drgn.Object(self.prog,
+                                  self.eventfd_ctx_t, value=eventfd_addr)
+        if eventfd_obj.id < 0:
+            print(f"looks wrong address: eventfd_obj.id = {eventfd_obj.id} < 0",
+                  file=sys.stderr)
+            return
+        wqh = eventfd_obj.wqh
+        entries = waitqueue_for_each_entry(wqh) if waitqueue_active(wqh) else []
+        task_structp_t = self.prog.type("struct task_struct *")
+        null = drgn.NULL(self.prog, task_structp_t)
+        for entry in entries:
+            func_addr = entry.func.value_()
+            try:
+                func_sym = self.prog.symbol(func_addr).name
+            except LookupError:
+                func_sym = f"0x{func_addr:x}"
+
+            t = null
+            if func_sym in (
+                "default_wake_function",
+                "autoremove_wake_function",
+                "woken_wake_function",
+            ):
+                t = drgn.cast(task_structp_t, entry.private)
+            elif func_sym == "pollwake" and entry.private.value_() != 0:
+                pwq = drgn.cast(
+                    self.prog.type("struct poll_wqueues *"),
+                    entry.private,
+                )
+                t = pwq.polling_task
+
+            if t != null:
+                s = self.prog.stack_trace(t) if with_stack_trace else None
+                yield ("task", t, func_sym, s)
+            else:
+                yield ("callback", entry, func_sym, None)
+
+
+def get_all_eventfds(pid=None, fd=None):
+    if fd is not None:
+        q = f'FD == {fd} && type == "eventfd"'
+    else:
+        q = 'FD && type == "eventfd"'
+    cmd = ["lsfd", "-n", "-Q", q, "-o", "COMMAND,PID,FD,EVENTFD.ID", "--json"]
+    if pid is not None:
+        cmd.extend(["-p", str(pid)])
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        fds = json.loads(result.stdout)
+
+    except subprocess.CalledProcessError as e:
+        print(f"failed in executing lsfd: {e.stderr}", file=sys.stderr)
+        sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"failed in parsing json output from lsfd: {e}", file=sys.stderr)
+        sys.exit(1)
+    for elt in fds.get('lsfd', []):
+        yield (elt.get('command') or '', elt['pid'], elt['fd'], elt['eventfd.id'])
+
+
+def positive_decimal(text):
+    """Parse a positive decimal integer."""
+    try:
+        value = int(text, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a decimal integer"
+        ) from exc
+
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            "must be greater than zero"
+        )
+
+    return value
+
+
+def nonnegative_decimal(text):
+    """Parse a non-negative decimal integer."""
+    try:
+        value = int(text, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a decimal integer"
+        ) from exc
+
+    if value < 0:
+        raise argparse.ArgumentTypeError(
+            "must not be negative"
+        )
+
+    return value
+
+
+def hexadecimal_address(text):
+    if not text.startswith("0x"):
+        raise argparse.ArgumentTypeError(
+            f"{text!r} must start with '0x'"
+        )
+
+    try:
+        return int(text, 16)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a valid hexadecimal value"
+        ) from exc
+
+
+def event_set(text):
+    """Parse a comma-separated list of event names."""
+    items = [item.strip() for item in text.split(",") if item.strip()]
+    if not items:
+        raise argparse.ArgumentTypeError("event list must not be empty")
+    unknown = [item for item in items if item not in VALID_EVENTS]
+    if unknown:
+        valid_str = ", ".join(sorted(VALID_EVENTS))
+        raise argparse.ArgumentTypeError(
+            f"unknown event(s): {', '.join(unknown)} (valid: {valid_str})"
+        )
+    return frozenset(items)
+
+
+def parse_single_target(command_parser, text, allow_ctx=True):
+    """
+    Parse a single target string.
+    Returns:
+      ("ctx", eventfdctx)
+      ("pid_fd", (pid, fd))
+      ("pid", pid)
+    """
+    if text.startswith("0x"):
+        if not allow_ctx:
+            command_parser.error(
+                f"invalid target {text!r}: context addresses (0x...) are not supported here"
+            )
+        try:
+            eventfdctx = hexadecimal_address(text)
+        except argparse.ArgumentTypeError as exc:
+            command_parser.error(f"invalid eventfd context {text!r}: {exc}")
+        return ("ctx", eventfdctx)
+
+    if ":" in text:
+        parts = text.split(":", 1)
+        try:
+            pid = positive_decimal(parts[0])
+        except argparse.ArgumentTypeError as exc:
+            command_parser.error(f"invalid PID in PID:FD {text!r}: {exc}")
+        try:
+            fd = nonnegative_decimal(parts[1])
+        except argparse.ArgumentTypeError as exc:
+            command_parser.error(f"invalid FD in PID:FD {text!r}: {exc}")
+        return ("pid_fd", (pid, fd))
+
+    try:
+        pid = positive_decimal(text)
+    except argparse.ArgumentTypeError as exc:
+        expected = "EVENTFDCTX, PID, or PID:FD" if allow_ctx else "PID or PID:FD"
+        command_parser.error(f"invalid target {text!r}: expected {expected}")
+    return ("pid", pid)
+
+
+def parse_targets(command_parser, target_list, allow_ctx=True):
+    """
+    Parse a list of target strings.
+    Empty list means all eventfds on the system.
+    """
+    if not target_list:
+        return []
+    return [parse_single_target(command_parser, t, allow_ctx=allow_ctx) for t in target_list]
+
+
+#
+# Subcommand handlers
+#
+
+def cmd_help(args):
+    if args.topic is None:
+        args.root_parser.print_help()
+        return 0
+
+    command_parser = args.command_parsers.get(args.topic)
+
+    if command_parser is None:
+        args.help_parser.error(
+            f"unknown subcommand: {args.topic}"
+        )
+
+    command_parser.print_help()
+    return 0
+
+
+def cmd_list(args):
+    parsed = parse_targets(args.command_parser, args.target, allow_ctx=False)
+
+    tracer = EventfdTracer(False, False)
+    header_printed = False
+    header_fmt = "{:<16} {:>7} {:>4} {:>6} {}"
+
+    def ensure_header():
+        nonlocal header_printed
+        if not args.noheading and not header_printed:
+            print(header_fmt.format("COMMAND", "PID", "FD", "ID", "CONTEXT"))
+            header_printed = True
+
+    seen = set()
+    count = 0
+
+    if not parsed:
+        queries = [(None, None)]
+    else:
+        queries = []
+        for kind, val in parsed:
+            if kind == "pid_fd":
+                queries.append(val)
+            elif kind == "pid":
+                queries.append((val, None))
+
+    for pid, fd in queries:
+        found_for_query = False
+        for comm, p, f, eventfd_id in get_all_eventfds(pid, fd):
+            if (p, f) in seen:
+                continue
+            seen.add((p, f))
+            ensure_header()
+            try:
+                ctx = tracer.resolve(p, f)
+                print(f"{comm:<16} {p:>7d} {f:>4d} {eventfd_id:>6d} 0x{ctx:016x}")
+                count += 1
+                found_for_query = True
+            except ValueError as exc:
+                print(f"warning: {exc}", file=sys.stderr)
+
+        if not found_for_query and fd is not None:
+            try:
+                tracer.resolve(pid, fd)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            print(f"error: (pid: {pid} fd: {fd}) not found", file=sys.stderr)
+            return 1
+
+    if count == 0 and not parsed and not args.noheading:
+        print(header_fmt.format("COMMAND", "PID", "FD", "ID", "CONTEXT"))
+
+    return 0
+
+
+def cmd_trace(args):
+    parsed = parse_targets(args.command_parser, args.target, allow_ctx=True)
+    if args.kernel_only:
+        mode = "kernel"
+    elif args.user_only:
+        mode = "user"
+    else:
+        mode = "both"
+
+    program, kmap, dirmap = gen_program(
+        mode,
+        stack_trace=args.stack_trace,
+        event_filter=args.event,
+    )
+    if not kmap:
+        args.command_parser.error(
+            f"no matching probe points for mode={mode!r} and event filter"
+        )
+
+    if args.quiet:
+        verbosity = -1
+    elif args.verbose:
+        verbosity = 1
+    else:
+        verbosity = 0
+
+    tracer = EventfdTracer(program, kmap, verbosity=verbosity)
+
+    if not parsed:
+        if not tracer.prepare_all():
+            print("no eventfd found on the system",
+                  file=sys.stderr)
+            return 1
+    else:
+        any_found = False
+        for kind, val in parsed:
+            if kind == "ctx":
+                if tracer.prepare_ctx(val):
+                    any_found = True
+                else:
+                    print(f"failed in preparing (eventfd-ctx = 0x{val:16x})",
+                          file=sys.stderr)
+            elif kind == "pid_fd":
+                p, f = val
+                if tracer.prepare(p, f):
+                    any_found = True
+                else:
+                    print(f"failed in preparing (pid = {p}, fd = {f})",
+                          file=sys.stderr)
+            elif kind == "pid":
+                if tracer.prepare_pid(val):
+                    any_found = True
+                else:
+                    print(f"no eventfd found for pid = {val}",
+                          file=sys.stderr)
+        if not any_found:
+            print("no matching eventfd found to trace", file=sys.stderr)
+            return 1
+
+    tracer.trace(args.count, mode, dirmap)
+    return 0
+
+
+def _print_waiters_for_ctx(tracer, eventfdctx, stack_trace, prefix=""):
+    for kind, obj, func_sym, s in tracer.waiters(eventfdctx, stack_trace):
+        if kind == "task":
+            comm = obj.comm.string_().decode('utf-8', 'replace')
+            print(f'{prefix}{comm}[{obj.pid.value_():d}] ({func_sym})')
+            if stack_trace and s is not None:
+                print(s)
+        else:
+            print(f'{prefix}[kernel] {func_sym}')
+
+
+def cmd_waiters(args):
+    parsed = parse_targets(args.command_parser, args.target, allow_ctx=True)
+    tracer = EventfdTracer(False, False)
+
+    if not parsed:
+        for _, p, f, _ in get_all_eventfds(None):
+            try:
+                ctx = tracer.resolve(p, f)
+            except ValueError:
+                continue
+            prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: "
+            _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
+        return 0
+
+    multi = (len(parsed) > 1)
+    for kind, val in parsed:
+        if kind == "ctx":
+            prefix = f"0x{val:16x}: " if multi else ""
+            _print_waiters_for_ctx(tracer, val, args.stack_trace, prefix=prefix)
+        elif kind == "pid_fd":
+            p, f = val
+            try:
+                ctx = tracer.resolve(p, f)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                continue
+            prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: " if multi else ""
+            _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
+        elif kind == "pid":
+            for _, p, f, _ in get_all_eventfds(val):
+                try:
+                    ctx = tracer.resolve(p, f)
+                except ValueError:
+                    continue
+                prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: "
+                _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
+    return 0
+
+
+#
+# Argument parser construction
+#
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="eventfdtrace",
+        description="Inspect and trace Linux eventfd objects.",
+        allow_abbrev=False,
+    )
+
+    subparsers = parser.add_subparsers(
+        dest="subcommand",
+        metavar="SUBCOMMAND",
+        title="subcommands",
+        required=True,
+    )
+
+    command_parsers = {}
+
+    #
+    # help
+    #
+
+    help_parser = subparsers.add_parser(
+        "help",
+        help="show help for the command or a subcommand",
+        description=(
+            "Show help for eventfdtrace or one of its subcommands."
+        ),
+        allow_abbrev=False,
+    )
+
+    help_parser.add_argument(
+        "topic",
+        nargs="?",
+        metavar="SUBCOMMAND",
+        help="subcommand whose help should be shown",
+    )
+
+    help_parser.set_defaults(
+        handler=cmd_help,
+    )
+
+    command_parsers["help"] = help_parser
+
+    #
+    # list [PID]
+    #
+
+    list_parser = subparsers.add_parser(
+        "list",
+        help="list eventfd contexts",
+        description="List eventfd contexts, optionally limited to PID or PID:FD.",
+        allow_abbrev=False,
+    )
+
+    list_parser.add_argument(
+        "-n",
+        "--noheading",
+        action="store_true",
+        help="do not print a header",
+    )
+
+    list_parser.add_argument(
+        "target",
+        nargs="*",
+        metavar="PID[:FD]",
+        help="process ID or PID:FD whose eventfds should be listed",
+    )
+
+    list_parser.set_defaults(
+        handler=cmd_list,
+        command_parser=list_parser,
+    )
+
+    command_parsers["list"] = list_parser
+
+    #
+    # trace [options] [EVENTFDCTX | PID[:FD]]
+    #
+
+    trace_parser = subparsers.add_parser(
+        "trace",
+        help="trace kernel and/or user-space eventfd activity",
+        description=(
+            "Trace kernel and/or user-space activity on eventfd objects "
+            "selected by EVENTFDCTX, PID, or PID:FD (or all eventfds if omitted)."
+        ),
+        allow_abbrev=False,
+    )
+
+    trace_parser.add_argument(
+        "target",
+        nargs="*",
+        metavar="TARGET",
+        help="EVENTFDCTX, PID, or PID:FD (omit for all eventfds)",
+    )
+
+    trace_parser.add_argument(
+        "-c",
+        "--count",
+        type=nonnegative_decimal,
+        default=1,
+        metavar="COUNT",
+        help=(
+            "stop after COUNT events; "
+            "0 means no limit (default: 1)"
+        ),
+    )
+
+    trace_parser.add_argument(
+        "-k",
+        "--stack-trace",
+        action="store_true",
+        help=(
+            "show a stack trace for each event "
+            "(kernel stack for kernel events, user stack for user events)"
+        ),
+    )
+
+    side_group = trace_parser.add_mutually_exclusive_group()
+    side_group.add_argument(
+        "-K",
+        "--kernel-only",
+        action="store_true",
+        help="trace only kernel-side eventfd operations",
+    )
+    side_group.add_argument(
+        "-U",
+        "--user-only",
+        action="store_true",
+        help="trace only user-space eventfd operations",
+    )
+
+    trace_parser.add_argument(
+        "-e",
+        "--event",
+        type=event_set,
+        default=None,
+        metavar="EVENT[,EVENT...]",
+        help=(
+            "trace only specified event types: "
+            "read, write, poll, remove (default: all)"
+        ),
+    )
+
+    verbosity_group = trace_parser.add_mutually_exclusive_group()
+    verbosity_group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="suppress 'Tracing ...' status messages",
+    )
+    verbosity_group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="print each target eventfd context as it is prepared",
+    )
+
+    trace_parser.set_defaults(
+        handler=cmd_trace,
+        command_parser=trace_parser,
+    )
+
+    command_parsers["trace"] = trace_parser
+
+    #
+    # waiters [EVENTFDCTX | PID[:FD]]
+    #
+
+    waiters_parser = subparsers.add_parser(
+        "waiters",
+        help="show waiters for an eventfd context",
+        description=(
+            "Show tasks or kernel callbacks waiting on an eventfd "
+            "selected either by EVENTFDCTX, PID, or PID:FD."
+        ),
+        allow_abbrev=False,
+    )
+
+    waiters_parser.add_argument(
+        "target",
+        nargs="*",
+        metavar="TARGET",
+        help="EVENTFDCTX, PID, or PID:FD (omit for all eventfds)",
+    )
+
+    waiters_parser.add_argument(
+        "-k",
+        "--stack-trace",
+        action="store_true",
+        help="show a stack trace for each waiting task",
+    )
+
+    waiters_parser.set_defaults(
+        handler=cmd_waiters,
+        command_parser=waiters_parser,
+    )
+
+    command_parsers["waiters"] = waiters_parser
+
+    #
+    # cmd_help() needs access to the root parser and all
+    # subcommand parsers.
+    #
+
+    help_parser.set_defaults(
+        root_parser=parser,
+        help_parser=help_parser,
+        command_parsers=command_parsers,
+    )
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
