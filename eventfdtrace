@@ -158,7 +158,7 @@ class EventfdTracer():
                 raise RuntimeError(f"Symbol {f} not found")
             self.bpf.attach_kprobe(event=f, fn_name=cb)
 
-    def resolve(self, pid, fd):
+    def resolve_info(self, pid, fd):
         task = find_task(self.prog, pid)
         if not task:
             raise ValueError(f"pid {pid} not found")
@@ -169,8 +169,18 @@ class EventfdTracer():
             raise ValueError(f"(pid: {pid} fd: {fd}) doesn't open an eventfd")
         priv = fobj.private_data
         eventfd_ctx = drgn.cast(self.eventfd_ctx_t, priv)
+        comm = task.comm.string_().decode('utf-8', 'replace')
+        eventfd_id = eventfd_ctx.id.value_()
+        return comm, eventfd_id, eventfd_ctx.value_()
 
-        return eventfd_ctx.value_()
+    def resolve(self, pid, fd):
+        _, _, ctx = self.resolve_info(pid, fd)
+        return ctx
+
+    def get_ctx_id(self, eventfd_addr):
+        eventfd_obj = drgn.Object(self.prog,
+                                  self.eventfd_ctx_t, value=eventfd_addr)
+        return eventfd_obj.id.value_()
 
     def _register_target(self, k, pid, fd):
         v = self.eventfd_ctxs.get(k, None)
@@ -584,54 +594,151 @@ def cmd_trace(args):
     return 0
 
 
-def _print_waiters_for_ctx(tracer, eventfdctx, stack_trace, prefix=""):
+WAITERS_ROW_FMT = "{:<16} {:>7} {:>4} {:>6} {:<18} {:<21} {}"
+
+
+def _print_waiters_for_ctx(
+    tracer,
+    eventfdctx,
+    stack_trace,
+    ensure_header,
+    comm="-",
+    pid=None,
+    fd=None,
+    eventfd_id=None,
+):
+    count = 0
+    pid_str = f"{pid:d}" if pid is not None else "-"
+    fd_str = f"{fd:d}" if fd is not None else "-"
+    id_str = f"{eventfd_id:d}" if eventfd_id is not None else "-"
+    ctx_str = f"0x{eventfdctx:016x}"
+
     for kind, obj, func_sym, s in tracer.waiters(eventfdctx, stack_trace):
+        ensure_header()
         if kind == "task":
-            comm = obj.comm.string_().decode('utf-8', 'replace')
-            print(f'{prefix}{comm}[{obj.pid.value_():d}] ({func_sym})')
-            if stack_trace and s is not None:
-                print(s)
+            wcomm = obj.comm.string_().decode('utf-8', 'replace')
+            waiter_str = f"{wcomm}[{obj.pid.value_():d}]"
         else:
-            print(f'{prefix}[kernel] {func_sym}')
+            waiter_str = "-"
+        print(
+            WAITERS_ROW_FMT.format(
+                comm, pid_str, fd_str, id_str, ctx_str, func_sym, waiter_str
+            )
+        )
+        if stack_trace and s is not None:
+            for line in str(s).splitlines():
+                print(f"        {line}")
+        count += 1
+    return count
 
 
 def cmd_waiters(args):
     parsed = parse_targets(args.command_parser, args.target, allow_ctx=True)
     tracer = EventfdTracer(False, False)
 
+    header_printed = False
+
+    def ensure_header():
+        nonlocal header_printed
+        if not args.noheading and not header_printed:
+            print(
+                WAITERS_ROW_FMT.format(
+                    "COMMAND", "PID", "FD", "ID", "CONTEXT", "FUNC", "WAITER"
+                )
+            )
+            header_printed = True
+
+    seen = set()
+    total = 0
+    had_error = False
+
     if not parsed:
-        for _, p, f, _ in get_all_eventfds(None):
+        for comm, p, f, eventfd_id in get_all_eventfds(None):
+            if (p, f) in seen:
+                continue
+            seen.add((p, f))
             try:
                 ctx = tracer.resolve(p, f)
             except ValueError:
                 continue
-            prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: "
-            _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
-        return 0
-
-    multi = (len(parsed) > 1)
-    for kind, val in parsed:
-        if kind == "ctx":
-            prefix = f"0x{val:16x}: " if multi else ""
-            _print_waiters_for_ctx(tracer, val, args.stack_trace, prefix=prefix)
-        elif kind == "pid_fd":
-            p, f = val
-            try:
-                ctx = tracer.resolve(p, f)
-            except ValueError as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                continue
-            prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: " if multi else ""
-            _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
-        elif kind == "pid":
-            for _, p, f, _ in get_all_eventfds(val):
-                try:
-                    ctx = tracer.resolve(p, f)
-                except ValueError:
+            total += _print_waiters_for_ctx(
+                tracer,
+                ctx,
+                args.stack_trace,
+                ensure_header,
+                comm=comm,
+                pid=p,
+                fd=f,
+                eventfd_id=eventfd_id,
+            )
+    else:
+        for kind, val in parsed:
+            if kind == "ctx":
+                if ("ctx", val) in seen:
                     continue
-                prefix = f"0x{ctx:16x} [pid:{p} fd:{f}]: "
-                _print_waiters_for_ctx(tracer, ctx, args.stack_trace, prefix=prefix)
-    return 0
+                seen.add(("ctx", val))
+                try:
+                    eventfd_id = tracer.get_ctx_id(val)
+                except drgn.FaultError as exc:
+                    print(f"error: failed to read context 0x{val:016x}: {exc}",
+                          file=sys.stderr)
+                    had_error = True
+                    continue
+                total += _print_waiters_for_ctx(
+                    tracer,
+                    val,
+                    args.stack_trace,
+                    ensure_header,
+                    comm="-",
+                    pid=None,
+                    fd=None,
+                    eventfd_id=eventfd_id,
+                )
+            elif kind == "pid_fd":
+                p, f = val
+                if (p, f) in seen:
+                    continue
+                seen.add((p, f))
+                try:
+                    comm, eventfd_id, ctx = tracer.resolve_info(p, f)
+                except ValueError as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    had_error = True
+                    continue
+                total += _print_waiters_for_ctx(
+                    tracer,
+                    ctx,
+                    args.stack_trace,
+                    ensure_header,
+                    comm=comm,
+                    pid=p,
+                    fd=f,
+                    eventfd_id=eventfd_id,
+                )
+            elif kind == "pid":
+                for comm, p, f, eventfd_id in get_all_eventfds(val):
+                    if (p, f) in seen:
+                        continue
+                    seen.add((p, f))
+                    try:
+                        ctx = tracer.resolve(p, f)
+                    except ValueError:
+                        continue
+                    total += _print_waiters_for_ctx(
+                        tracer,
+                        ctx,
+                        args.stack_trace,
+                        ensure_header,
+                        comm=comm,
+                        pid=p,
+                        fd=f,
+                        eventfd_id=eventfd_id,
+                    )
+
+    if total == 0 and not had_error and not args.noheading:
+        ensure_header()
+
+    return 1 if (had_error and total == 0) else 0
 
 
 #
@@ -828,6 +935,13 @@ def build_parser():
         "--stack-trace",
         action="store_true",
         help="show a stack trace for each waiting task",
+    )
+
+    waiters_parser.add_argument(
+        "-n",
+        "--noheading",
+        action="store_true",
+        help="do not print a header",
     )
 
     waiters_parser.set_defaults(

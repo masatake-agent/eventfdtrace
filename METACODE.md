@@ -104,7 +104,7 @@ Linux カーネルの `fs/eventfd.c`、`include/linux/eventfd.h`、および汎�
 ```text
 eventfdtrace help [SUBCOMMAND]
 eventfdtrace list [-n|--noheading] [TARGET ...]
-eventfdtrace waiters [-k|--stack-trace] [TARGET ...]
+eventfdtrace waiters [-k|--stack-trace] [-n|--noheading] [TARGET ...]
 eventfdtrace trace [-c COUNT|--count COUNT] [-k|--stack-trace]
                    [-K|--kernel-only | -U|--user-only]
                    [-e EVENT[,EVENT...]|--event EVENT[,EVENT...]]
@@ -138,14 +138,23 @@ eventfdtrace trace [-c COUNT|--count COUNT] [-k|--stack-trace]
 - `-n` / `--noheading`:
   表のヘッダ行の出力を抑制する。
 
-#### `waiters [-k|--stack-trace] [TARGET ...]`
+#### `waiters [-k|--stack-trace] [-n|--noheading] [TARGET ...]`
 指定された `TARGET ...` の `eventfd` のウェイトキュー（`ctx->wqh`）に登録されているすべての待機エントリ
-（Waiters）を静的に検査して表示する。
-- タスクが直接待機している場合は `COMM[PID]` を表示する。
-- カスタム起床関数（`ep_poll_callback`、`irqfd_wakeup`、`vhost_poll_wakeup` 等）が登録されて
-  いる場合はその起床関数シンボル（およびヒューリスティック拡張で取得可能な情報）を表示する。
-- `-k` / `--stack-trace` が指定された場合、待機しているタスクのカーネルスタックトレースを
-  併せて表示する。
+（Waiters）を静的に検査し、`list` と揃えたヘッダ付きの表形式で表示する。
+カラムは `COMMAND`, `PID`, `FD`, `ID`, `CONTEXT`, `FUNC`, `WAITER` の順で出力される。
+- `COMMAND`, `PID`, `FD`, `ID`, `CONTEXT`:
+  `list` と同じ幅・整列で対象 `eventfd` のオーナー情報を表示する（`EVENTFDCTX` を直接指定した
+  場合は `COMMAND`, `PID`, `FD` が `-` となる）。
+- `FUNC`:
+  ウェイトキューに登録されている起床関数シンボル（`pollwake`, `ep_poll_callback`,
+  `irqfd_wakeup`, `vhost_poll_wakeup` 等）。
+- `WAITER`:
+  タスクが直接待機している場合は `COMM[TID]`、カーネルコールバック等でタスクが紐付かない場合は
+  `-` を表示する。
+- `-k` / `--stack-trace`:
+  待機しているタスクのカーネルスタックトレースを該当行の直下にインデントして併せて表示する。
+- `-n` / `--noheading`:
+  表のヘッダ行の出力を抑制する。
 
 #### `trace [OPTIONS] [TARGET ...]`
 指定された `TARGET ...`（省略時はシステム上の全 `eventfd`）に対するカーネル空間およびユーザ空間の
