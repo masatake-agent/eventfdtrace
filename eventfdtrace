@@ -159,19 +159,24 @@ class EventfdTracer():
             self.bpf.attach_kprobe(event=f, fn_name=cb)
 
     def resolve_info(self, pid, fd):
-        task = find_task(self.prog, pid)
-        if not task:
-            raise ValueError(f"pid {pid} not found")
-        fobj = fget(task, fd)
-        if not fobj:
-            raise ValueError(f"(pid: {pid} fd: {fd}) is not open")
-        if self.prog.variable('eventfd_fops').address_of_() != fobj.f_op:
-            raise ValueError(f"(pid: {pid} fd: {fd}) doesn't open an eventfd")
-        priv = fobj.private_data
-        eventfd_ctx = drgn.cast(self.eventfd_ctx_t, priv)
-        comm = task.comm.string_().decode('utf-8', 'replace')
-        eventfd_id = eventfd_ctx.id.value_()
-        return comm, eventfd_id, eventfd_ctx.value_()
+        try:
+            task = find_task(self.prog, pid)
+            if not task:
+                raise ValueError(f"pid {pid} not found")
+            fobj = fget(task, fd)
+            if not fobj:
+                raise ValueError(f"(pid: {pid} fd: {fd}) is not open")
+            if self.prog.variable('eventfd_fops').address_of_() != fobj.f_op:
+                raise ValueError(f"(pid: {pid} fd: {fd}) doesn't open an eventfd")
+            priv = fobj.private_data
+            eventfd_ctx = drgn.cast(self.eventfd_ctx_t, priv)
+            comm = task.comm.string_().decode('utf-8', 'replace')
+            eventfd_id = eventfd_ctx.id.value_()
+            return comm, eventfd_id, eventfd_ctx.value_()
+        except drgn.FaultError as exc:
+            raise ValueError(
+                f"failed to inspect (pid: {pid} fd: {fd}) while process state changed: {exc}"
+            ) from exc
 
     def resolve(self, pid, fd):
         _, _, ctx = self.resolve_info(pid, fd)
@@ -282,43 +287,80 @@ class EventfdTracer():
             except KeyboardInterrupt:
                 exit()
 
-    def waiters(self, eventfd_addr, with_stack_trace):
+    def waiters(self, eventfd_addr, with_stack_trace, max_retries=3, max_entries=1024):
         eventfd_obj = drgn.Object(self.prog,
                                   self.eventfd_ctx_t, value=eventfd_addr)
-        if eventfd_obj.id < 0:
-            print(f"looks wrong address: eventfd_obj.id = {eventfd_obj.id} < 0",
-                  file=sys.stderr)
-            return
-        wqh = eventfd_obj.wqh
-        entries = waitqueue_for_each_entry(wqh) if waitqueue_active(wqh) else []
         task_structp_t = self.prog.type("struct task_struct *")
+        poll_wqueuesp_t = self.prog.type("struct poll_wqueues *")
         null = drgn.NULL(self.prog, task_structp_t)
-        for entry in entries:
-            func_addr = entry.func.value_()
+
+        last_err = None
+        for attempt in range(max_retries):
+            results = []
+            seen_entries = set()
+            retry_needed = False
             try:
-                func_sym = self.prog.symbol(func_addr).name
-            except LookupError:
-                func_sym = f"0x{func_addr:x}"
+                if eventfd_obj.id < 0:
+                    print(
+                        f"looks wrong address: eventfd_obj.id = {eventfd_obj.id} < 0",
+                        file=sys.stderr,
+                    )
+                    return
+                wqh = eventfd_obj.wqh
+                entries = waitqueue_for_each_entry(wqh) if waitqueue_active(wqh) else []
+                for entry in entries:
+                    entry_addr = entry.value_()
+                    if entry_addr in seen_entries or len(seen_entries) >= max_entries:
+                        last_err = "waitqueue loop or size limit exceeded"
+                        retry_needed = True
+                        break
+                    seen_entries.add(entry_addr)
 
-            t = null
-            if func_sym in (
-                "default_wake_function",
-                "autoremove_wake_function",
-                "woken_wake_function",
-            ):
-                t = drgn.cast(task_structp_t, entry.private)
-            elif func_sym == "pollwake" and entry.private.value_() != 0:
-                pwq = drgn.cast(
-                    self.prog.type("struct poll_wqueues *"),
-                    entry.private,
-                )
-                t = pwq.polling_task
+                    func_addr = entry.func.value_()
+                    try:
+                        func_sym = self.prog.symbol(func_addr).name
+                    except LookupError:
+                        if attempt + 1 < max_retries:
+                            last_err = f"unrecognized callback address 0x{func_addr:x}"
+                            retry_needed = True
+                            break
+                        func_sym = f"0x{func_addr:x}"
 
-            if t != null:
-                s = self.prog.stack_trace(t) if with_stack_trace else None
-                yield ("task", t, func_sym, s)
-            else:
-                yield ("callback", entry, func_sym, None)
+                    t = null
+                    if func_sym in (
+                        "default_wake_function",
+                        "autoremove_wake_function",
+                        "woken_wake_function",
+                    ):
+                        t = drgn.cast(task_structp_t, entry.private)
+                    elif func_sym == "pollwake":
+                        if entry.private.value_() != 0:
+                            pwq = drgn.cast(poll_wqueuesp_t, entry.private)
+                            t = pwq.polling_task
+                        if t == null and attempt + 1 < max_retries:
+                            last_err = "pollwake entry had null polling_task"
+                            retry_needed = True
+                            break
+
+                    if t != null:
+                        wcomm = t.comm.string_().decode('utf-8', 'replace')
+                        wtid = t.pid.value_()
+                        s = str(self.prog.stack_trace(t)) if with_stack_trace else None
+                        results.append(("task", (wcomm, wtid), func_sym, s))
+                    else:
+                        results.append(("callback", None, func_sym, None))
+            except drgn.FaultError as exc:
+                last_err = str(exc)
+                retry_needed = True
+
+            if not retry_needed:
+                yield from results
+                return
+
+        print(
+            f"warning: waitqueue changed while reading 0x{eventfd_addr:016x}: {last_err}",
+            file=sys.stderr,
+        )
 
 
 def get_all_eventfds(pid=None, fd=None):
@@ -616,8 +658,8 @@ def _print_waiters_for_ctx(
     for kind, obj, func_sym, s in tracer.waiters(eventfdctx, stack_trace):
         ensure_header()
         if kind == "task":
-            wcomm = obj.comm.string_().decode('utf-8', 'replace')
-            waiter_str = f"{wcomm}[{obj.pid.value_():d}]"
+            wcomm, wtid = obj
+            waiter_str = f"{wcomm}[{wtid:d}]"
         else:
             waiter_str = "-"
         print(
@@ -626,7 +668,7 @@ def _print_waiters_for_ctx(
             )
         )
         if stack_trace and s is not None:
-            for line in str(s).splitlines():
+            for line in s.splitlines():
                 print(f"        {line}")
         count += 1
     return count
