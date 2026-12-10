@@ -20,3 +20,11 @@ adapting to kernel changes or resolving build/runtime failures—read
 [METACODE.md](METACODE.md) before making changes. It documents the
 architecture, kernel-internal mappings, probe strategies, and known
 kernel/BCC caveats.
+
+## Verification
+
+After making changes, verify them with the test suite in `tests/`:
+
+- Non-root CLI checks: `make check`
+- Full kernel integration tests (requires root, `drgn`, debuginfo, and BCC):
+  `sudo make check`

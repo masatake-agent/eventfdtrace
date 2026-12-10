@@ -17,11 +17,16 @@ ifndef MD2MAN
   endif
 endif
 
-.PHONY: all doc man clean install
+PYTHON ?= python3
+
+.PHONY: all doc man check clean install
 
 all: $(MANPAGE)
 
 doc man: $(MANPAGE)
+
+check:
+	$(PYTHON) -m unittest discover -s tests -v
 
 $(MANPAGE): $(MANPAGE_SRC)
 ifeq ($(MD2MAN),go-md2man)

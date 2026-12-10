@@ -321,3 +321,23 @@ eventfdtrace trace [-c COUNT|--count COUNT] [-k|--stack-trace]
   `EVENTFDCTX` アドレスを `bpftrace` または `systemtap` (`stap`) のワンライナー／スクリプトに
   埋め込んでサブプロセス実行する方式に切り替えてもよい。CLI 仕様（第3節）さえ守られていれば、
   内部のトレーサ実装は柔軟に差し替えてよい。
+
+---
+
+## 6. テストスイートによる動作確認
+
+カーネル更新への追従や実装の書き換えを行った後は、`tests/test_eventfdtrace.py` を実行して
+すべてのサブコマンドが期待通りに動作することを検証する。
+
+```shell
+# 非 root（CLI 引数パース・ヘルプの検証のみ）
+make check
+
+# root（list / waiters / trace の実カーネル統合テスト込み）
+sudo make check
+```
+
+テストスイートは Python 標準の `unittest` のみに依存し、テストプロセス自身で `os.eventfd()`、
+`select.poll()`、`select.epoll()`、および `/dev/kvm`（利用可能な場合）の `KVM_IRQFD` を
+生成して `list`・`waiters`・`trace`（ユーザ空間およびカーネル空間のスタックトレースを含む）を
+決定論的に検証する。
