@@ -72,6 +72,37 @@ vhost-3417406[3417447]: kernel read(0xffff8a2fc260acc0) [pid:3417406 fd:48]
         ret_from_fork_asm+0x1a [kernel]
 ```
 
+## Requirements
+
+Running `eventfdtrace` requires root privileges and the following software:
+
+- **Python 3** (3.10 or later)
+- **drgn** and kernel debuginfo for the running kernel (via local
+  `kernel-debuginfo` packages or `debuginfod`)
+- **lsfd(1)** from `util-linux` (with `--json` and `EVENTFD.ID` support)
+- **python3-bcc** and matching kernel headers (`kernel-devel`) for the
+  `trace` subcommand
+- **go-md2man** or **pandoc** (optional, for building the man page)
+
+### Installing dependencies on Fedora 44
+
+```sh
+sudo dnf install drgn python3-bcc kernel-devel-$(uname -r) util-linux
+```
+
+For kernel debuginfo, either rely on Fedora's `debuginfod` service or
+install the debuginfo package locally:
+
+```sh
+sudo dnf debuginfo-install kernel-core-$(uname -r)
+```
+
+To build the man page locally, also install `go-md2man` (or `pandoc`):
+
+```sh
+sudo dnf install go-md2man
+```
+
 ## Documentation
 
 See [eventfdtrace.8.md](eventfdtrace.8.md) for usage, options, requirements,
