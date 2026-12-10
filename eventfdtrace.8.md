@@ -224,3 +224,7 @@ names or inlining behavior may change across kernel versions.
 # AUTHOR
 
 Masatake YAMATO
+
+# LICENSE
+
+MIT License. See the `LICENSE` file distributed with **eventfdtrace**.
